@@ -21,10 +21,12 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.layernorm import _launch_fused_layer_norm_backward
+from flag_gems.ops.contiguous import contiguous
+from flag_gems.ops.layernorm import layer_norm_backward as _generic_layer_norm_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.layer_norm_backward import _launch_fused_layer_norm_backward
 
 logger = logging.getLogger(__name__)
 
@@ -379,8 +381,11 @@ def layer_norm(
     width = math.prod(normalized_shape)
     rows = input.numel() // width
     output = torch.empty(input.shape, dtype=input.dtype, device=input.device)
-    # Preserve the flat, input-dtype statistics expected by the existing backward.
-    mean = torch.empty(rows, dtype=input.dtype, device=input.device)
+    # ATen keeps mean/rstd in the accumulation dtype (float32 for fp16/bfloat16),
+    # so the backward pass sees the unrounded statistics. Storing them in the
+    # input dtype loses precision in the affine weight gradient.
+    stats_dtype = torch.promote_types(input.dtype, torch.float32)
+    mean = torch.empty(rows, dtype=stats_dtype, device=input.device)
     rstd = torch.empty_like(mean)
     if rows == 0:
         return output, mean, rstd
@@ -466,12 +471,18 @@ def layer_norm_backward(
 ):
     logger.debug("GEMS_METAX LAYERNORM_BACKWARD")
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    # Empty normalized dimensions use the generic allocation-only contract.
+    if math.prod(normalized_shape) == 0:
+        return _generic_layer_norm_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+
+    grad_out = contiguous(grad_out.resolve_neg())
+    input = contiguous(input.resolve_neg())
+    mean = contiguous(mean.resolve_neg())
+    rstd = contiguous(rstd.resolve_neg())
+    weight = None if weight is None else contiguous(weight.resolve_neg())
+    bias = None if bias is None else contiguous(bias)
 
     N = math.prod(normalized_shape)
     M = input.numel() // N

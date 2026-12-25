@@ -25,6 +25,7 @@ attention:
   - 64
   - 128
   block_n:
+  - 16
   - 32
   - 64
   - 128
@@ -2182,6 +2183,17 @@ mm_gemm:
       scenario: ''
     num_warps: 8
     num_stages: 2
+  - META:
+      BM: 128
+      BN: 256
+      BK: 32
+      GROUP_M: 8
+      TRANSPOSE: false
+      STATIC_K: false
+      pipeline: basic
+      scenario: ''
+    num_warps: 8
+    num_stages: 3
   - META:
       BM: 256
       BN: 128

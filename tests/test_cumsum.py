@@ -23,6 +23,11 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+# fmt: off
+from flag_gems.ops.cumsum import cumsum as generic_cumsum  # isort: skip  # noqa: flag_gems_dispatch
+from flag_gems.ops.cumsum import cumsum_out as generic_cumsum_out  # isort: skip  # noqa: flag_gems_dispatch
+# fmt: on
+
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
     CUMSUM_SHAPES = [(2, 32)]
@@ -37,25 +42,20 @@ random.seed(time.time() // 100)
 @pytest.mark.parametrize("shape", CUMSUM_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.INT_DTYPES)
 def test_cumsum(shape, dtype):
-    if flag_gems.vendor_name == "enflame" and dtype == torch.int16:
-        # the torch_gcu aten reference implementation fails an assertion for int16 at op_aten_cumsum.cc:144 and
-        # aborts ("output tensor's data type must match the input tensor's"),
-        # a process-level crash would swallow all subsequent test_cumsum cases as well as test_cumsum_empty/out.
-        # flag_gems.cumsum itself returns correctly for int16; this is a missing reference capability in the backend.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int16 and not utils.TO_CPU:
+        # Only the on-device reference path is affected: torch_gcu aten cumsum
+        # asserts at op_aten_cumsum.cc:144 for int16 ("output tensor's data type
+        # must match the input tensor's") and aborts, which would swallow every
+        # later test_cumsum case. With a CPU reference (--ref cpu) the reference
+        # is int64 and no aten call runs on the device, so the case is testable;
+        # flag_gems.cumsum returns the correct int16 result either way.
         pytest.skip(
-            "enflame: torch_gcu aten cumsum does not support int16 (op_aten_cumsum.cc:144 "
-            "asserts and then aborts), so no reference result can be obtained"
+            "enflame: the on-device torch_gcu aten cumsum reference aborts for int16 "
+            "(op_aten_cumsum.cc:144), so no device reference result can be obtained"
         )
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
         torch.cuda.manual_seed_all(0)
-
-    if flag_gems.vendor_name == "enflame" and dtype in utils.INT_DTYPES:
-        # The GCU cumsum requires the output dtype to match the input dtype,
-        # while the integer reference call below promotes int16/int32 to int64:
-        # topsatenCumsum aborts instead of raising. The enflame override itself
-        # is still covered by the float and empty-tensor cases.
-        pytest.skip("enflame does not support int16/int32 cumsum on GCU")
 
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     if dtype in utils.INT_DTYPES:
@@ -93,8 +93,6 @@ def test_cumsum(shape, dtype):
 def test_cumsum_empty(shape, dim, dtype):
     # Issue 4543: cumsum on an empty tensor must not raise (div-by-zero when a
     # scanned/leading dim is 0). Output should match torch.cumsum in shape/dtype.
-    if flag_gems.vendor_name == "enflame" and dtype in utils.INT_DTYPES:
-        pytest.skip("enflame does not support int16/int32 cumsum on GCU")
     if dtype in utils.INT_DTYPES:
         inp = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
     else:
@@ -128,3 +126,55 @@ def test_cumsum_out(shape, dtype):
     flag_gems.cumsum_out(inp, dim=dim, out=out)
 
     utils.gems_assert_close(out, ref_out_buf, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.skipif(
+    flag_gems.cumsum is not generic_cumsum,
+    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+)
+def test_cumsum_scalar(dim, dtype):
+    # Issue 12248: a 0-D input accepts dim 0/-1 and returns a 0-D result.
+    inp = torch.tensor(2, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.cumsum(ref_inp, dim=dim)
+
+    res_out = flag_gems.cumsum(inp, dim=dim)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype)
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(
+    flag_gems.cumsum is not generic_cumsum,
+    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+)
+def test_cumsum_scalar_invalid_dim():
+    inp = torch.tensor(2, dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(IndexError):
+        flag_gems.cumsum(inp, dim=1)
+
+
+@pytest.mark.cumsum_out
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.skipif(
+    flag_gems.cumsum_out is not generic_cumsum_out,
+    reason="Generic-only 0-D fix; vendor cumsum overrides unchanged",
+)
+def test_cumsum_out_scalar(dim):
+    inp = torch.tensor(2, dtype=torch.int32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    out = torch.empty((), dtype=torch.int64, device=flag_gems.device)
+    ref_out_buf = torch.empty((), dtype=torch.int64, device=ref_inp.device)
+
+    torch.cumsum(ref_inp, dim=dim, out=ref_out_buf)
+    ret = flag_gems.cumsum_out(inp, dim=dim, out=out)
+
+    assert ret is out
+    assert out.shape == ref_out_buf.shape == ()
+    assert out.dtype == ref_out_buf.dtype
+    utils.gems_assert_close(out, ref_out_buf, out.dtype)
